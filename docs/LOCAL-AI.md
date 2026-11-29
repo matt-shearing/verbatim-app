@@ -27,7 +27,7 @@ verbatim (this box)                        gpu-node (RTX 4080, 12GB)
 | `VERBATIM_AI_ENGINE` | `local` | `local` or `claude`. No silent fallback between them — if the transcript must stay local, it stays local. |
 | `VERBATIM_LOCAL_URL` | `http://127.0.0.1:11434` | Base URL of the server: Ollama on this machine. Use `http://127.0.0.1:11435` for the SSH tunnel to the 12 GB GPU node. Also `local_url` in `config.json`. |
 | `VERBATIM_LOCAL_MODEL` | `qwen3.6:27b` | Model tag. Needs about 17 GB of VRAM; use `gemma4:12b` on the 12 GB node. Also `local_model` in `config.json`. |
-| `VERBATIM_LOCAL_CTX_MAX` | `65536` | Upper limit on the context window. Each request is sized to its transcript, because Ollama's small default context truncates silently. |
+| `VERBATIM_LOCAL_CTX_MAX` | `65536` | Upper limit on the context window (also `local_ctx_max` in `config.json`, or `OLLAMA_CONTEXT_LENGTH`). Each request is sized to its transcript, because Ollama's small default context truncates silently. Set to `24576` when using the 12 GB GPU node so requests match its `OLLAMA_CONTEXT_LENGTH=24576` VRAM budget. |
 | `VERBATIM_GLOSSARY` | `~/.config/verbatim/glossary.md` | Private list of names and terms, given to the model so it can fix mis-heard words. Not in the repo. |
 
 `config.json` can also hold `"recorder": "Your Name"`, so the model knows who "You" is.

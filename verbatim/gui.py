@@ -15,33 +15,59 @@ from . import core
 from .core import VerbatimError
 
 # ── background jobs (analysis & attribution can take minutes on long meetings) ─
-_jobs: dict = {}                        # (full_id, kind) -> {"running","error"}
+_jobs: dict = {}                        # (full_id, kind) -> {"running","error","gen"}
 _jobs_lock = threading.Lock()
+_job_gen = 0
 
 
-def _run_job(full_id: str, kind: str, fn) -> None:
-    with _jobs_lock:
-        _jobs[(full_id, kind)] = {"running": True, "error": None}
+def _run_job(full_id: str, kind: str, fn, gen: int) -> None:
     err = None
     try:
         fn(full_id)
     except Exception as e:  # noqa: BLE001 — surface any failure to the client
         err = str(e)
     with _jobs_lock:
-        _jobs[(full_id, kind)] = {"running": False, "error": err}
+        cur = _jobs.get((full_id, kind))
+        if cur and cur.get("gen") == gen:
+            _jobs[(full_id, kind)] = {"running": False, "error": err, "gen": gen}
 
 
-def _start_job(full_id: str, kind: str, fn) -> None:
+def _start_job(full_id: str, kind: str, fn) -> bool:
+    """Start a background job if one is not already running.
+
+    Marks the job running under `_jobs_lock` BEFORE spawning the worker thread
+    so immediate status polls never observe stale pre-start state and rapid
+    duplicate clicks never launch concurrent jobs against single-slot Ollama.
+    """
+    global _job_gen
     with _jobs_lock:
         j = _jobs.get((full_id, kind))
         if j and j["running"]:
-            return
-    threading.Thread(target=_run_job, args=(full_id, kind, fn), daemon=True).start()
+            return False
+        _job_gen += 1
+        gen = _job_gen
+        _jobs[(full_id, kind)] = {"running": True, "error": None, "gen": gen}
+    try:
+        threading.Thread(
+            target=_run_job, args=(full_id, kind, fn, gen), daemon=True
+        ).start()
+    except Exception as e:
+        with _jobs_lock:
+            cur = _jobs.get((full_id, kind))
+            if cur and cur.get("gen") == gen:
+                _jobs[(full_id, kind)] = {
+                    "running": False, "error": str(e), "gen": gen
+                }
+        raise
+    return True
 
 
 def _job_status(full_id: str, kind: str) -> dict:
     with _jobs_lock:
-        return dict(_jobs.get((full_id, kind), {"running": False, "error": None}))
+        j = _jobs.get((full_id, kind))
+        if not j:
+            return {"running": False, "error": None}
+        return {"running": bool(j["running"]), "error": j["error"]}
 
 
 INDEX = r"""<!doctype html>

@@ -117,6 +117,7 @@ fn mutating_flows_against_scratch_backend() {
     }
     let job = app.summary_job.clone().unwrap();
     assert!(!job.running);
+    assert!(job.error.is_some(), "expected summary job to report AI error against unreachable backend");
     eprintln!("summary job finished: error = {:?}", job.error);
 
     // Identify speakers with a roster.
@@ -132,6 +133,7 @@ fn mutating_flows_against_scratch_backend() {
     }
     let job = app.identify_job.clone().unwrap();
     assert!(!job.running);
+    assert!(job.error.is_some(), "expected identify job to report AI error against unreachable backend");
     eprintln!("identify job finished: error = {:?}", job.error);
 
     // The note endpoint writes a file into the scratch notes directory.

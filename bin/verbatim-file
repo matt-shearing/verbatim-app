@@ -11,6 +11,7 @@ Nothing is sent off the machine.
 """
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -23,15 +24,27 @@ import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+from verbatim import core  # noqa: E402
+
 PROMPT = HERE / "verbatim" / "prompts" / "analysis.md"
 NOTES_DIR = Path(os.environ.get("VERBATIM_NOTES_DIR", Path.home() / "Meetings"))
 VOXTYPE_CONFIG = Path(os.environ.get(
     "VERBATIM_FILE_VOXTYPE_CONFIG", Path.home() / ".config/verbatim/voxtype-meeting.toml"))
 ENGINE = os.environ.get("VERBATIM_FILE_ENGINE", "parakeet")
 CHUNK_SECONDS = int(os.environ.get("VERBATIM_FILE_CHUNK", "120"))
-LLM_URL = os.environ.get("VERBATIM_FILE_LLM_URL", "http://127.0.0.1:8080").rstrip("/")
+LLM_URL = os.environ.get("VERBATIM_FILE_LLM_URL", "").rstrip("/")
 
-LOG_LINE = re.compile(r"^(Loading audio|Audio format|Processing|VAD:|\d{4}-\d\d-\d\dT)")
+LOG_LINE = re.compile(
+    r"^(?:"
+    r"Loading audio(?::|\s+from\s+\S*(?:/|\\|\.\w+)\S*)|"
+    r"Audio format:|"
+    r"Processing(?::|\.\.\.$|\s+\d+(?:\.\d+)?\s*(?:s|sec|ms|chunks?|frames?)\b|\s+with\s+\S+\.\.\.$)|"
+    r"VAD:\s*(?:enabled|disabled|detected|filtered|speech|silence|\d)|"
+    r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d"
+    r")"
+)
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 ROOM_NOTE = (
@@ -48,6 +61,34 @@ def log(msg):
 def stamp(seconds):
     s = int(seconds)
     return f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
+
+
+def safe_title(title: str) -> str:
+    """Sanitize a meeting title for safe use as a single filename component."""
+    return (re.sub(r'[/\\:*?"<>|\x00-\x1f]', "-", title).strip().strip(".")
+            or "In-person meeting")
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def cache_dir_for(audio: Path, engine: str = ENGINE,
+                  chunk_seconds: int = CHUNK_SECONDS) -> Path:
+    """Resume cache directory fingerprinted by filename, size, mtime, and header hash."""
+    st = audio.stat()
+    h = hashlib.sha256()
+    h.update(f"{audio.name}\0{st.st_size}\0{st.st_mtime_ns}\0".encode("utf-8"))
+    with audio.open("rb") as f:
+        h.update(f.read(65536))
+    tag = h.hexdigest()[:12]
+    return audio.parent / f".{audio.name}.{engine}-{chunk_seconds}s-{tag}"
 
 
 def duration(path):
@@ -69,7 +110,8 @@ def transcribe_chunk(wav, attempts=3):
             return " ".join(l for l in lines if l and not LOG_LINE.match(l))
         # A suspend/resume can leave the GPU briefly unusable; wait and retry.
         log(f"voxtype failed on {wav.name} (attempt {attempt}/{attempts}): {res.stderr[-200:].strip()}")
-        time.sleep(15 * attempt)
+        if attempt < attempts:
+            time.sleep(15 * attempt)
     raise RuntimeError(f"voxtype failed on {wav.name} after {attempts} attempts")
 
 
@@ -88,11 +130,11 @@ def transcribe(audio, workdir, cache):
     for i, chunk in enumerate(chunks):
         done = cache / f"{chunk.stem}.txt"
         if done.exists():
-            text = done.read_text()
+            text = done.read_text(encoding="utf-8")
         else:
             started = time.monotonic()
             text = transcribe_chunk(chunk)
-            done.write_text(text)
+            _atomic_write_text(done, text)
             log(f"transcribed {i + 1}/{len(chunks)} ({stamp(i * CHUNK_SECONDS)} of {stamp(total)}) "
                 f"in {time.monotonic() - started:.0f}s")
         if text:
@@ -101,42 +143,43 @@ def transcribe(audio, workdir, cache):
     return lines, total
 
 
-def llm_up():
-    try:
-        urllib.request.urlopen(f"{LLM_URL}/health", timeout=3)
-        return True
-    except Exception:
-        return False
+def llm_up(url=None):
+    base = (url or LLM_URL or core._local_settings()[0]).rstrip("/")
+    for path in ("/health", "/api/tags", "/v1/models"):
+        try:
+            with urllib.request.urlopen(f"{base}{path}", timeout=3):
+                return True
+        except Exception:
+            continue
+    return False
 
 
 def summarise(transcript, context):
+    custom_url = (os.environ.get("VERBATIM_FILE_LLM_URL") or LLM_URL or "").rstrip("/") or None
     started = False
-    if not llm_up():
+    if (custom_url in ("http://127.0.0.1:8080", "http://localhost:8080")
+            and not llm_up(custom_url)
+            and shutil.which("local-llm")):
         log("starting local-llm")
         subprocess.run(["local-llm", "start"], check=True, stdin=subprocess.DEVNULL)
         started = True
         for _ in range(180):
-            if llm_up():
+            if llm_up(custom_url):
                 break
             time.sleep(2)
         else:
-            raise RuntimeError("local-llm did not come up on " + LLM_URL)
+            raise RuntimeError("local-llm did not come up on " + custom_url)
     try:
-        prompt = (PROMPT.read_text()
+        prompt = (PROMPT.read_text(encoding="utf-8")
                   .replace("{{CONTEXT}}", context + "\n" + ROOM_NOTE)
                   .replace("{{TRANSCRIPT}}", transcript))
-        body = json.dumps({
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.3,
-            "max_tokens": 16000,
-        }).encode()
-        req = urllib.request.Request(f"{LLM_URL}/v1/chat/completions", data=body,
-                                     headers={"Content-Type": "application/json"})
+        notes = core.meeting_context_notes()
         log("summarising with the local model (several minutes for a long meeting)")
-        with urllib.request.urlopen(req, timeout=3600) as resp:
-            data = json.load(resp)
-        text = data["choices"][0]["message"].get("content") or ""
-        return re.sub(r"(?s)<think>.*?</think>", "", text).strip()
+        summary = core._llm_local(
+            prompt, timeout=3600, system=notes or None, url=custom_url)
+        if not summary.strip():
+            raise RuntimeError("model returned empty summary")
+        return summary
     finally:
         if started:
             subprocess.run(["local-llm", "stop"], stdin=subprocess.DEVNULL)
@@ -152,11 +195,11 @@ def main():
     os.umask(0o077)
     when = dt.datetime.fromtimestamp(args.audio.stat().st_mtime)
     NOTES_DIR.mkdir(parents=True, exist_ok=True)
-    note = NOTES_DIR / f"{when:%Y-%m-%d %H%M} - {args.title}.md"
+    note = NOTES_DIR / f"{when:%Y-%m-%d %H%M} - {safe_title(args.title)}.md"
 
     tmp_root = os.environ.get("XDG_RUNTIME_DIR") or None
     workdir = Path(tempfile.mkdtemp(prefix="verbatim-file-", dir=tmp_root))
-    cache = args.audio.parent / f".{args.audio.stem}.{ENGINE}-{CHUNK_SECONDS}s"
+    cache = cache_dir_for(args.audio)
     try:
         lines, total = transcribe(args.audio, workdir, cache)
     finally:
@@ -164,9 +207,9 @@ def main():
     transcript = "\n\n".join(lines)
     header = (f"# {args.title}\n\n- Recorded: {when:%Y-%m-%d %H:%M}\n"
               f"- Length: {stamp(total)}\n- Audio: `{args.audio}`\n"
-              f"- Processed locally (VoxType {ENGINE} + local-llm)\n")
+              f"- Processed locally (VoxType {ENGINE} + local AI)\n")
     body = f"## Transcript\n\n{transcript}\n"
-    note.write_text(f"{header}\n{body}")
+    _atomic_write_text(note, f"{header}\n{body}")
     shutil.rmtree(cache, ignore_errors=True)
     log(f"transcript saved: {note} ({len(transcript.split())} words)")
 
@@ -175,10 +218,12 @@ def main():
     context = f"Title: {args.title}\nDate: {when:%Y-%m-%d %H:%M}\nLength: {stamp(total)}"
     try:
         summary = summarise(transcript, context)
+        if not summary or not summary.strip():
+            raise RuntimeError("model returned empty summary")
     except Exception as e:
         log(f"summary failed, transcript is still saved: {e}")
         sys.exit(1)
-    note.write_text(f"{header}\n{summary}\n\n---\n\n{body}")
+    _atomic_write_text(note, f"{header}\n{summary}\n\n---\n\n{body}")
     log(f"summary added: {note}")
 
 

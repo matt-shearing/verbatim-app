@@ -92,9 +92,13 @@ def speech_regions(x: np.ndarray) -> list[tuple[int, int]]:
         return []
     fr = x[:n * FRAME].reshape(n, FRAME)
     db = 10 * np.log10(np.mean(fr * fr, axis=1) + 1e-10)
-    floor = np.percentile(db, 20)
+    # Use a low percentile capped at -40 dB so tracks with >80% continuous or
+    # AGC-compressed speech do not pull the noise floor up into active speech.
+    floor = min(float(np.percentile(db, 5)), -40.0)
     thr = max(floor + 9.0, -55.0)
-    if np.percentile(db, 99) < thr:          # a silent channel
+    # Only bail out on genuinely silent/noise-only channels, never on sparse
+    # speakers (<1% duty cycle) whose speech sits well above the floor.
+    if float(np.max(db)) < thr:
         return []
     on = db > thr
     regions, start = [], None
@@ -144,6 +148,11 @@ def embed(sess, x: np.ndarray, regions: list[tuple[int, int]]) -> list:
     return embs
 
 
+def _unit(v: np.ndarray) -> np.ndarray:
+    """L2-normalize a vector for exact cosine similarity comparisons."""
+    return v / (np.linalg.norm(v) + 1e-9)
+
+
 def cluster(embs: list) -> list[int]:
     """Average-linkage agglomerative clustering on cosine similarity.
 
@@ -153,7 +162,7 @@ def cluster(embs: list) -> list[int]:
     idx = [i for i, e in enumerate(embs) if e is not None]
     if not idx:
         return [0] * len(embs)
-    E = np.array([embs[i] for i in idx])
+    E = np.array([_unit(np.asarray(embs[i], dtype=np.float64)) for i in idx])
     groups: list[list[int] | None] = [[k] for k in range(len(idx))]
     # Mean pairwise similarity between clusters, kept current with the
     # Lance-Williams update so a two-hour meeting clusters in seconds.
@@ -172,14 +181,15 @@ def cluster(embs: list) -> list[int]:
         groups[a] += groups[b]
         groups[b] = None
     groups = [g for g in groups if g]
-    # Fold tiny clusters (under 3 % of segments) into their nearest neighbour:
-    # they are usually laughter, a cough or a line of crosstalk.
+    # Fold tiny clusters (under 3 % of segments) into their nearest neighbour
+    # using L2-normalized centroids so assignment matches cosine similarity
+    # regardless of intra-cluster variance.
     big = [g for g in groups if len(g) >= max(2, 0.03 * len(idx))] or groups
-    cent = [E[g].mean(axis=0) for g in big]
+    cent = [_unit(E[g].mean(axis=0)) for g in big]
     lab = np.zeros(len(idx), dtype=int)
     for g in groups:
-        c = E[g].mean(axis=0)
-        lab[g] = int(np.argmax([c @ k for k in cent]))
+        c = _unit(E[g].mean(axis=0))
+        lab[g] = int(np.argmax([float(c @ k) for k in cent]))
     order: dict[int, int] = {}
     labels, last = [], 0
     pos = dict(zip(idx, lab))

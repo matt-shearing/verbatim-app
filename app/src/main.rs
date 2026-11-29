@@ -94,6 +94,7 @@ pub enum JobKind {
 pub struct Job {
     pub meeting_id: String,
     pub running: bool,
+    pub starting: bool,
     pub error: Option<String>,
 }
 
@@ -160,6 +161,8 @@ pub struct App {
     pub block_edit: Option<BlockEdit>,
     pub summary_job: Option<Job>,
     pub identify_job: Option<Job>,
+    summary_job_seq: u64,
+    identify_job_seq: u64,
     pub busy: Option<String>,
     pub notice: Option<Notice>,
 }
@@ -193,9 +196,9 @@ pub enum Message {
     ToggleIdentify,
     WhoInput(String),
     Identify,
-    JobStarted(JobKind, String, Result<Value, String>),
+    JobStarted(JobKind, String, u64, Result<Value, String>),
     PollJobs,
-    JobPolled(JobKind, String, Result<JobStatus, String>),
+    JobPolled(JobKind, String, u64, Result<JobStatus, String>),
     OpenNote,
     NoteWritten(Result<Value, String>),
     OpenAudio,
@@ -248,6 +251,8 @@ impl App {
             block_edit: None,
             summary_job: None,
             identify_job: None,
+            summary_job_seq: 0,
+            identify_job_seq: 0,
             busy: None,
             notice: None,
         };
@@ -306,16 +311,33 @@ impl App {
         ])
     }
 
+    fn job_seq(&self, kind: JobKind) -> u64 {
+        match kind {
+            JobKind::Summary => self.summary_job_seq,
+            JobKind::Identify => self.identify_job_seq,
+        }
+    }
+
+    fn next_job_seq(&mut self, kind: JobKind) -> u64 {
+        let seq = match kind {
+            JobKind::Summary => &mut self.summary_job_seq,
+            JobKind::Identify => &mut self.identify_job_seq,
+        };
+        *seq += 1;
+        *seq
+    }
+
     fn poll_job(&self, kind: JobKind, id: &str) -> Task<Message> {
         let api = self.api.clone();
         let mid = id.to_string();
         let id = id.to_string();
+        let seq = self.job_seq(kind);
         Task::perform(
             api::run(move || match kind {
                 JobKind::Summary => api.analysis_status(&mid),
                 JobKind::Identify => api.identify_status(&mid),
             }),
-            move |r| Message::JobPolled(kind, id.clone(), r),
+            move |r| Message::JobPolled(kind, id.clone(), seq, r),
         )
     }
 
@@ -595,12 +617,18 @@ impl App {
             Message::Summarise => {
                 let Some(d) = &self.detail else { return Task::none() };
                 let id = d.id.clone();
+                let seq = self.next_job_seq(JobKind::Summary);
                 self.tab = Tab::Summary;
-                self.summary_job = Some(Job { meeting_id: id.clone(), running: true, error: None });
+                self.summary_job = Some(Job {
+                    meeting_id: id.clone(),
+                    running: true,
+                    starting: true,
+                    error: None,
+                });
                 let api = self.api.clone();
                 let mid = id.clone();
                 Task::perform(api::run(move || api.action(&mid, "analyze", json!({}))), move |r| {
-                    Message::JobStarted(JobKind::Summary, id.clone(), r)
+                    Message::JobStarted(JobKind::Summary, id.clone(), seq, r)
                 })
             }
             Message::ToggleIdentify => {
@@ -614,45 +642,77 @@ impl App {
             Message::Identify => {
                 let Some(d) = &self.detail else { return Task::none() };
                 let id = d.id.clone();
+                let seq = self.next_job_seq(JobKind::Identify);
                 self.show_identify = false;
                 self.tab = Tab::Transcript;
-                self.identify_job = Some(Job { meeting_id: id.clone(), running: true, error: None });
+                self.identify_job = Some(Job {
+                    meeting_id: id.clone(),
+                    running: true,
+                    starting: true,
+                    error: None,
+                });
                 let api = self.api.clone();
                 let mid = id.clone();
                 let who = self.who.trim().to_string();
                 Task::perform(
                     api::run(move || api.action(&mid, "identify", json!({ "who": who }))),
-                    move |r| Message::JobStarted(JobKind::Identify, id.clone(), r),
+                    move |r| Message::JobStarted(JobKind::Identify, id.clone(), seq, r),
                 )
             }
-            Message::JobStarted(kind, id, result) => {
-                if let Err(e) = result {
-                    let job = match kind {
-                        JobKind::Summary => &mut self.summary_job,
-                        JobKind::Identify => &mut self.identify_job,
-                    };
-                    *job = Some(Job { meeting_id: id, running: false, error: Some(e) });
+            Message::JobStarted(kind, id, seq, result) => {
+                if seq != self.job_seq(kind) {
+                    return Task::none();
+                }
+                let job = match kind {
+                    JobKind::Summary => &mut self.summary_job,
+                    JobKind::Identify => &mut self.identify_job,
+                };
+                match result {
+                    Ok(_) => {
+                        if let Some(j) = job.as_mut().filter(|j| same_id(&j.meeting_id, &id)) {
+                            j.starting = false;
+                        }
+                    }
+                    Err(e) => {
+                        *job = Some(Job {
+                            meeting_id: id,
+                            running: false,
+                            starting: false,
+                            error: Some(e),
+                        });
+                    }
                 }
                 Task::none()
             }
             Message::PollJobs => {
                 let mut tasks = Vec::new();
                 for (kind, job) in [(JobKind::Summary, &self.summary_job), (JobKind::Identify, &self.identify_job)] {
-                    if let Some(j) = job.as_ref().filter(|j| j.running) {
+                    if let Some(j) = job.as_ref().filter(|j| j.running && !j.starting) {
                         tasks.push(self.poll_job(kind, &j.meeting_id));
                     }
                 }
                 Task::batch(tasks)
             }
-            Message::JobPolled(kind, id, result) => {
+            Message::JobPolled(kind, id, seq, result) => {
+                if seq != self.job_seq(kind) {
+                    return Task::none();
+                }
                 let Ok(status) = result else { return Task::none() };
                 let slot = match kind {
                     JobKind::Summary => &mut self.summary_job,
                     JobKind::Identify => &mut self.identify_job,
                 };
+                if slot.as_ref().is_some_and(|j| j.starting) {
+                    return Task::none();
+                }
                 let tracked = slot.as_ref().is_some_and(|j| same_id(&j.meeting_id, &id));
                 if status.running {
-                    *slot = Some(Job { meeting_id: id, running: true, error: None });
+                    *slot = Some(Job {
+                        meeting_id: id,
+                        running: true,
+                        starting: false,
+                        error: None,
+                    });
                     return Task::none();
                 }
                 if !tracked {
@@ -661,7 +721,12 @@ impl App {
                     return Task::none();
                 }
                 let was_running = slot.as_ref().is_some_and(|j| j.running);
-                *slot = Some(Job { meeting_id: id.clone(), running: false, error: status.error.clone() });
+                *slot = Some(Job {
+                    meeting_id: id.clone(),
+                    running: false,
+                    starting: false,
+                    error: status.error.clone(),
+                });
                 if !was_running {
                     return Task::none();
                 }
@@ -949,5 +1014,68 @@ mod tests {
         assert!(b[0].ai);
         assert_eq!(b[0].tag, "Speaker 0");
         assert_eq!(b[1].tag, "");
+    }
+
+    #[test]
+    fn stale_job_poll_does_not_clobber_newly_started_job() {
+        let (mut app, _) = App::new(OmarchyTheme::load(), Options::default());
+        let id = "11111111-2222-3333-4444-555555555555".to_string();
+        app.selected = Some(id.clone());
+        app.detail = Some(MeetingDetail {
+            id: id.clone(),
+            title: "Standup".into(),
+            started_human: String::new(),
+            duration_secs: Some(120),
+            speaker_slots: Vec::new(),
+            analysis: "Old summary".into(),
+            stats: Vec::new(),
+            note_path: None,
+            note_exists: false,
+            audio_path: None,
+        });
+
+        // Initial poll captured seq 0 before Summarise was clicked.
+        let pre_start_seq = app.job_seq(JobKind::Summary);
+        let _ = app.update(Message::Summarise);
+        let started_seq = app.job_seq(JobKind::Summary);
+        assert!(started_seq > pre_start_seq);
+        assert!(app.summary_job.as_ref().unwrap().running);
+
+        // Stale pre-start poll returns running=false; must be ignored.
+        let _ = app.update(Message::JobPolled(
+            JobKind::Summary,
+            id.clone(),
+            pre_start_seq,
+            Ok(JobStatus { running: false, error: None, done: true }),
+        ));
+        assert!(app.summary_job.as_ref().unwrap().running);
+        assert!(app.notice.is_none());
+
+        // Even a current-seq poll while POST /analyze is still in flight is ignored.
+        let _ = app.update(Message::JobPolled(
+            JobKind::Summary,
+            id.clone(),
+            started_seq,
+            Ok(JobStatus { running: false, error: None, done: true }),
+        ));
+        assert!(app.summary_job.as_ref().unwrap().running);
+
+        // Once JobStarted succeeds, a subsequent completion poll finishes the job.
+        let _ = app.update(Message::JobStarted(
+            JobKind::Summary,
+            id.clone(),
+            started_seq,
+            Ok(json!({ "status": "started" })),
+        ));
+        assert!(!app.summary_job.as_ref().unwrap().starting);
+
+        let _ = app.update(Message::JobPolled(
+            JobKind::Summary,
+            id.clone(),
+            started_seq,
+            Ok(JobStatus { running: false, error: None, done: true }),
+        ));
+        assert!(!app.summary_job.as_ref().unwrap().running);
+        assert_eq!(app.notice.as_ref().map(|n| n.text.as_str()), Some("Summary ready."));
     }
 }

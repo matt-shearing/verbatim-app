@@ -436,7 +436,27 @@ def _vox(*args: str, timeout: int | None = 300) -> str:
 
 
 # ── LLM plumbing (local server or Claude CLI) ───────────────────────────────
-def _llm_post(url: str, payload: dict, timeout: int) -> dict:
+def _extract_error_detail(raw: str) -> str:
+    """Extract an error message from Ollama ({"error": "..."}) or
+    OpenAI-compatible ({"error": {"message": "..."}}) error JSON."""
+    if not raw:
+        return ""
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return ""
+    if not isinstance(parsed, dict):
+        return ""
+    err = parsed.get("error")
+    if isinstance(err, str):
+        return err.strip()
+    if isinstance(err, dict):
+        return str(err.get("message") or err.get("error") or "").strip()
+    return ""
+
+
+def _llm_post(url: str, payload: dict, timeout: int, *,
+              reraise_404: bool = False, model: str | None = None) -> dict:
     import urllib.request
     import urllib.error
     req = urllib.request.Request(
@@ -446,20 +466,26 @@ def _llm_post(url: str, payload: dict, timeout: int) -> dict:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
-        if e.code == 404:
-            raise
-        detail = ""
+        raw = ""
         try:
-            detail = json.loads(e.read().decode("utf-8"))["error"]["message"]
+            raw = e.read().decode("utf-8", errors="replace")
         except Exception:
             pass
+        detail = _extract_error_detail(raw)
+        is_missing_model = ("model" in detail.lower() and "not found" in detail.lower())
+        if e.code == 404 and reraise_404 and not is_missing_model:
+            raise
+        e.close()
+        mdl = model or payload.get("model") or _local_settings()[1]
+        hint = (f" — is model '{mdl}' pulled? (ollama pull {mdl})"
+                if (e.code == 404 or not detail or "not found" in detail.lower())
+                else "")
         raise VerbatimError(
-            f"local AI server error ({e.code}): {detail or e.reason} — "
-            f"is model '{_local_settings()[1]}' pulled? "
-            f"(ollama pull {_local_settings()[1]})")
+            f"local AI server error ({e.code}): {detail or e.reason}{hint}")
     except urllib.error.URLError as e:
+        base = url.split("/api/")[0].split("/v1/")[0]
         raise VerbatimError(
-            f"local AI server unreachable at {_local_settings()[0]} ({e.reason}) — "
+            f"local AI server unreachable at {base} ({e.reason}) — "
             "start it (see docs/LOCAL-AI.md) or set VERBATIM_AI_ENGINE=claude")
     except TimeoutError:
         raise VerbatimError(f"local AI analysis timed out after {timeout}s")
@@ -505,43 +531,123 @@ def _local_settings() -> tuple[str, str]:
     return url.rstrip("/"), model
 
 
-def _num_ctx(prompt: str) -> int:
-    """Context window for a prompt: about 3 characters a token, plus room for
-    an 8k-token answer, rounded up to 4k and capped at LOCAL_CTX_MAX."""
-    need = len(prompt) // 3 + 8192
-    return min(max(-(-need // 4096) * 4096, 8192), LOCAL_CTX_MAX)
+def _local_ctx_max() -> int:
+    """Maximum context window to request from the local LLM server.
+
+    Priority: VERBATIM_LOCAL_CTX_MAX > config.json 'local_ctx_max' >
+    OLLAMA_CONTEXT_LENGTH > LOCAL_CTX_MAX.
+    """
+    env_max = os.environ.get("VERBATIM_LOCAL_CTX_MAX")
+    if env_max:
+        try:
+            return max(4096, int(env_max))
+        except ValueError:
+            pass
+    cfg_max = read_config().get("local_ctx_max")
+    if cfg_max is not None:
+        try:
+            return max(4096, int(cfg_max))
+        except (TypeError, ValueError):
+            pass
+    ollama_ctx = os.environ.get("OLLAMA_CONTEXT_LENGTH")
+    if ollama_ctx:
+        try:
+            return max(4096, int(ollama_ctx))
+        except ValueError:
+            pass
+    return max(4096, int(LOCAL_CTX_MAX))
 
 
-def _llm_local(prompt: str, timeout: int = 600) -> str:
+def _estimate_tokens(text: str) -> int:
+    """Conservative token estimate (~2.5 chars/token for timestamped transcripts)."""
+    return (len(text) * 2 + 4) // 5
+
+
+def _num_ctx(prompt: str, system: str = "", ctx_max: int | None = None) -> int:
+    """Context window for a prompt: ~2.5 chars/token plus room for an 8k-token
+    answer, rounded up to 4k and capped at _local_ctx_max()."""
+    cap = _local_ctx_max() if ctx_max is None else max(4096, int(ctx_max))
+    need = _estimate_tokens(prompt) + _estimate_tokens(system) + 8192
+    return min(max(-(-need // 4096) * 4096, 8192), cap)
+
+
+def _clean_llm_output(out: str, *, truncated: bool = False) -> str:
+    """Strip closed <think> blocks and reject unclosed reasoning or empty output."""
+    cleaned = re.sub(r"<think>.*?</think>\s*", "", out or "", flags=re.S)
+    if "<think>" in cleaned or "</think>" in cleaned:
+        raise VerbatimError(
+            "local AI model output was truncated inside a <think> block — "
+            "disable thinking or raise VERBATIM_LOCAL_CTX_MAX")
+    cleaned = cleaned.strip()
+    if not cleaned:
+        if truncated:
+            raise VerbatimError(
+                "local AI model returned empty output (truncated at token/context limit)")
+        raise VerbatimError("local AI model returned empty output")
+    return cleaned
+
+
+def _llm_local(prompt: str, timeout: int = 600, model: str | None = None,
+               system: str | None = None, url: str | None = None) -> str:
     """Run the prompt against the local model server at LOCAL_URL. Prefers
     Ollama's native /api/chat (so reasoning models can have thinking disabled —
     with it on, a meeting pass burns minutes and thousands of tokens musing);
     falls back to OpenAI-compatible /v1/chat/completions for llama.cpp, vLLM
     and friends. Stdlib only — no pip deps."""
     import urllib.error
-    url, model = _local_settings()
-    msgs = [{"role": "user", "content": prompt}]
+    default_url, default_model = _local_settings()
+    base_url = (url or default_url).rstrip("/")
+    use_model = model or default_model
+    cap = _local_ctx_max()
+    est_in = _estimate_tokens(prompt) + _estimate_tokens(system or "")
+    ctx = _num_ctx(prompt, system=system or "", ctx_max=cap)
+    if est_in > cap - 4096:
+        print(
+            f"verbatim: warning: prompt (~{est_in} tokens) approaches or exceeds "
+            f"local context ceiling ({cap}); transcript may be truncated — "
+            "raise VERBATIM_LOCAL_CTX_MAX / local_ctx_max if VRAM allows",
+            file=sys.stderr,
+        )
+    msgs = []
+    if system:
+        msgs.append({"role": "system", "content": system})
+    msgs.append({"role": "user", "content": prompt})
+    truncated = False
     try:
-        data = _llm_post(f"{url}/api/chat", {
-            "model": model, "messages": msgs, "think": False, "stream": False,
-            "options": {"temperature": 0.2, "num_ctx": _num_ctx(prompt)},
-        }, timeout)
+        data = _llm_post(f"{base_url}/api/chat", {
+            "model": use_model, "messages": msgs, "think": False, "stream": False,
+            "options": {"temperature": 0.2, "num_ctx": ctx},
+        }, timeout, reraise_404=True, model=use_model)
         out = (data.get("message") or {}).get("content", "")
-    except urllib.error.HTTPError:
-        data = _llm_post(f"{url}/v1/chat/completions", {
-            "model": model, "messages": msgs,
+        truncated = data.get("done_reason") == "length"
+        eval_in = data.get("prompt_eval_count")
+        if isinstance(eval_in, int) and eval_in >= ctx - 256:
+            print(
+                f"verbatim: warning: Ollama evaluated {eval_in} prompt tokens "
+                f"against num_ctx={ctx}; input may have been truncated",
+                file=sys.stderr,
+            )
+    except urllib.error.HTTPError as e:
+        e.close()
+        data = _llm_post(f"{base_url}/v1/chat/completions", {
+            "model": use_model, "messages": msgs,
             "temperature": 0.2, "stream": False,
-        }, timeout)
+            "chat_template_kwargs": {"enable_thinking": False},
+        }, timeout, reraise_404=False, model=use_model)
         try:
-            out = data["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError):
+            choice = data["choices"][0]
+            out = (choice.get("message") or {}).get("content")
+            truncated = choice.get("finish_reason") == "length"
+        except (KeyError, IndexError, TypeError, AttributeError):
             raise VerbatimError(
                 f"unexpected response from local AI server: {str(data)[:200]}")
-    # Strip a reasoning-model <think> block if the server left one inline.
-    out = re.sub(r"^\s*<think>.*?</think>\s*", "", out or "", flags=re.S)
-    if not out.strip():
-        raise VerbatimError("local AI model returned empty output")
-    return out.strip()
+    if truncated:
+        print(
+            f"verbatim: warning: local AI output was truncated (hit token/context "
+            f"limit; num_ctx={ctx})",
+            file=sys.stderr,
+        )
+    return _clean_llm_output(out or "", truncated=truncated)
 
 
 def _llm_claude(prompt: str, timeout: int = 600, model: str | None = None) -> str:
@@ -567,15 +673,16 @@ def _llm_claude(prompt: str, timeout: int = 600, model: str | None = None) -> st
 
 
 def run_llm(prompt: str, timeout: int = 600, engine: str | None = None,
-            model: str | None = None) -> str:
+            model: str | None = None, system: str | None = None) -> str:
     """Dispatch a prompt to the configured AI engine. There is deliberately no
     silent fallback from local to cloud — if the transcript must stay on the
     network, it stays on the network."""
     eng = engine or AI_ENGINE
     if eng == "local":
-        return _llm_local(prompt, timeout=timeout)
+        return _llm_local(prompt, timeout=timeout, model=model, system=system)
     if eng == "claude":
-        return _llm_claude(prompt, timeout=timeout, model=model)
+        full_prompt = f"{system}\n\n{prompt}" if system else prompt
+        return _llm_claude(full_prompt, timeout=timeout, model=model)
     raise VerbatimError(f"unknown AI engine '{eng}' (use 'local' or 'claude')")
 
 
@@ -875,21 +982,25 @@ def identify_speakers(meeting_id: str, refresh: bool = False,
                          for u in utts)
     tmpl = (PROMPT_DIR / "identify.md").read_text(encoding="utf-8")
     prompt = tmpl.replace("{{NUMBERED}}", numbered)
-    notes = meeting_context_notes()
-    if notes:
-        prompt = notes + "\n\n" + prompt
+    sys_parts = []
     if roster:
         names = [n.strip() for n in re.split(r"[,;\n]", roster) if n.strip()]
         if names:
-            prompt = (
+            recorder = (read_config().get("recorder") or "").strip()
+            rec_hint = "" if recorder else '; the first is the recorder/"You"'
+            sys_parts.append(
                 "KNOWN PARTICIPANTS (ground truth — use ONLY these names, do "
-                "not invent anyone else; the first is the recorder/\"You\"):\n"
+                f"not invent anyone else{rec_hint}):\n"
                 + "\n".join(f"- {n}" for n in names)
                 + "\n\nSplit any merged far-end speaker apart into these people "
-                  "from conversational context.\n\n" + prompt
+                  "from conversational context."
             )
+    notes = meeting_context_notes()
+    if notes:
+        sys_parts.append(notes)
+    system = "\n\n".join(sys_parts) or None
 
-    out = run_llm(prompt, timeout=900)
+    out = run_llm(prompt, timeout=900, system=system)
 
     data = _extract_json(out)
     if not isinstance(data, dict) or "segments" not in data:
@@ -1023,11 +1134,10 @@ def analyze(meeting_id: str, model: str | None = None, timeout: int = 600,
            f"Date: {m.started_dt:%A %d %B %Y, %H:%M}\n"
            f"Duration: {m.duration_human}")
     notes = meeting_context_notes()
-    if notes:
-        ctx += "\n\n" + notes
     prompt = tmpl.replace("{{CONTEXT}}", ctx).replace("{{TRANSCRIPT}}", transcript)
 
-    out = run_llm(prompt, timeout=timeout, engine=engine, model=model)
+    out = run_llm(prompt, timeout=timeout, engine=engine, model=model,
+                  system=notes or None)
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     analysis_cache_path(m.id).write_text(out, encoding="utf-8")
     return out
@@ -1120,9 +1230,14 @@ def write_state(state: str, **kw) -> dict:
     d.update(kw)
     d["updated_at"] = int(time.time())
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = STATE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(d), encoding="utf-8")
-    tmp.replace(STATE_FILE)
+    tmp = STATE_FILE.with_name(
+        f".{STATE_FILE.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(json.dumps(d), encoding="utf-8")
+        os.replace(tmp, STATE_FILE)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     return d
 
 
@@ -1228,12 +1343,34 @@ def spawn_processing(audio: Path, title: str | None, started_at: int | None,
     env = dict(os.environ)
     env["PYTHONPATH"] = f"{root}{os.pathsep}{env['PYTHONPATH']}" \
         if env.get("PYTHONPATH") else str(root)
-    log = open(_VERBATIM_STATE / "process.log", "ab")
-    proc = subprocess.Popen(["nice", "-n", "10", *args], cwd=root, env=env,
-                            stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                            start_new_session=True)
-    write_state("processing", title=title, audio=str(audio), pid=proc.pid,
-                message="Starting transcription")
+    _VERBATIM_STATE.mkdir(parents=True, exist_ok=True)
+    t0 = int(time.time())
+    with open(_VERBATIM_STATE / "process.log", "ab") as log:
+        proc = subprocess.Popen(["nice", "-n", "10", *args], cwd=root, env=env,
+                                stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                start_new_session=True)
+    # Do not overwrite state if the child already updated state.json (e.g.
+    # fast failure writing state="error" or early progress update).
+    try:
+        cur = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        cur = {}
+    audio_str = str(audio)
+    child_updated = (
+        cur.get("pid") == proc.pid
+        or (cur.get("audio") == audio_str
+            and cur.get("state") in ("error", "idle")
+            and int(cur.get("updated_at") or 0) >= t0)
+    )
+    if not child_updated:
+        rc = proc.poll()
+        if rc is None:
+            write_state("processing", title=title, audio=audio_str, pid=proc.pid,
+                        message="Starting transcription")
+        elif rc != 0:
+            write_state("error", title=title, audio=audio_str,
+                        message=f"Processing exited immediately (code {rc}). "
+                                "Run `verbatim import` on the audio to retry.")
 
 
 def _guess_started(audio: Path) -> int:
@@ -1265,19 +1402,24 @@ def process_recording(audio: Path, title: str | None = None,
     store = MEETINGS_DB.parent / f"{stamp:%Y-%m-%d-%H%M}-{_slug(title)[:60]}"
     store.mkdir(parents=True, exist_ok=True)
     root = Path(__file__).resolve().parent.parent
-    proc = subprocess.Popen(
-        [str(VENV_PYTHON), "-m", "verbatim.transcribe", str(audio),
-         str(store / "transcript.json")],
-        cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    for line in proc.stdout:
-        try:
-            p = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        write_state("processing", message=f"{p['message']} ({int(p['progress'] * 100)}%)",
-                    **common)
-    err = proc.stderr.read()
-    if proc.wait() != 0:
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as err_file:
+        proc = subprocess.Popen(
+            [str(VENV_PYTHON), "-m", "verbatim.transcribe", str(audio),
+             str(store / "transcript.json")],
+            cwd=root, stdout=subprocess.PIPE, stderr=err_file, text=True)
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            try:
+                p = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            write_state("processing", message=f"{p['message']} ({int(p['progress'] * 100)}%)",
+                        **common)
+        proc.stdout.close()
+        rc = proc.wait()
+        err_file.seek(0)
+        err = err_file.read()
+    if rc != 0:
         raise VerbatimError("transcription failed: "
                             + " ".join(err.strip().splitlines()[-3:])[:400])
 
