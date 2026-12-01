@@ -58,6 +58,7 @@ def _session_options():
 # Cosine similarity of ECAPA embeddings: same voice ~0.3-0.55, different
 # voices ~0.17 (measured on the 2026-09-30 meeting). Merge above this.
 SAME_SPEAKER = float(os.environ.get("VERBATIM_SAME_SPEAKER", "0.27"))
+MIN_CENTROID_SEG_S = float(os.environ.get("VERBATIM_MIN_CENTROID_SEG_S", "2.0"))
 
 
 def say(progress: float, message: str) -> None:
@@ -200,6 +201,62 @@ def cluster(embs: list) -> list[int]:
     return labels
 
 
+def compute_cluster_centroids(
+    entries: list[tuple[str, str, int, int, np.ndarray | None]],
+    min_dur_s: float = MIN_CENTROID_SEG_S,
+) -> tuple[dict[str, list[float]], dict[str, dict]]:
+    """Compute duration-weighted L2-normalized centroids per speaker cluster.
+
+    Only segments of at least `min_dur_s` seconds (default 2.0 s) with a valid
+    embedding contribute, avoiding noisy short backchannels.
+    `entries` items are `(speaker_id, source, start_sample, end_sample, emb)`.
+    """
+    min_samples = int(min_dur_s * SR)
+    acc: dict[str, np.ndarray] = {}
+    dur: dict[str, float] = {}
+    cnt: dict[str, int] = {}
+    ch_map: dict[str, str] = {}
+
+    for spk_id, src, s, e, emb in entries:
+        if emb is None or not spk_id:
+            continue
+        samples = e - s
+        if samples < min_samples:
+            continue
+        v = np.asarray(emb, dtype=np.float64).reshape(-1)
+        if v.size == 0 or not np.all(np.isfinite(v)):
+            continue
+        norm = float(np.linalg.norm(v))
+        if norm <= 1e-12:
+            continue
+        uv = v / norm
+        sec = samples / float(SR)
+        if spk_id not in acc:
+            acc[spk_id] = uv * sec
+            dur[spk_id] = sec
+            cnt[spk_id] = 1
+            ch_map[spk_id] = "mic" if src == "microphone" else "loopback"
+        else:
+            acc[spk_id] = acc[spk_id] + uv * sec
+            dur[spk_id] += sec
+            cnt[spk_id] += 1
+
+    centroids: dict[str, list[float]] = {}
+    info: dict[str, dict] = {}
+    for spk_id, vec_sum in acc.items():
+        norm = float(np.linalg.norm(vec_sum))
+        if norm <= 1e-12:
+            continue
+        unit = vec_sum / norm
+        centroids[spk_id] = [round(float(x), 6) for x in unit]
+        info[spk_id] = {
+            "channel": ch_map[spk_id],
+            "duration_s": round(dur[spk_id], 2),
+            "segments": cnt[spk_id],
+        }
+    return centroids, info
+
+
 # ── main ────────────────────────────────────────────────────────────────────
 def transcribe(audio: str, out_path: str) -> dict:
     import onnx_asr
@@ -247,6 +304,23 @@ def transcribe(audio: str, out_path: str) -> dict:
     for i, lab in zip(others, cluster(embs)):
         speaker[i] = f"SPEAKER_{lab + first:02d}"
 
+    # Compute duration-weighted L2-normalized cluster centroids (segments >= 2.0 s)
+    # for both remote clusters and the microphone track so enrollment/matching
+    # works without re-decoding Opus audio.
+    centroid_entries: list[tuple[str, str, int, int, np.ndarray | None]] = [
+        (speaker[i], items[i][0], items[i][1], items[i][2], emb)
+        for i, emb in zip(others, embs)
+        if speaker[i] is not None
+    ]
+    if nch >= 2 and "microphone" in audio_of:
+        mic_indices = [i for i, (src, _, _) in enumerate(items) if src == "microphone"]
+        if mic_indices:
+            mic_embs = embed(spk, audio_of["microphone"],
+                             [items[i][1:] for i in mic_indices])
+            for i, emb in zip(mic_indices, mic_embs):
+                centroid_entries.append(("You", "microphone", items[i][1], items[i][2], emb))
+    cluster_centroids, cluster_info = compute_cluster_centroids(centroid_entries)
+
     segments = []
     for (src, s, e), text, who in zip(items, texts, speaker):
         if not text:
@@ -258,7 +332,9 @@ def transcribe(audio: str, out_path: str) -> dict:
         })
     result = {"segments": segments, "total_chunks": 1,
               "engine": f"verbatim-offline/{ASR_MODEL}",
-              "duration_ms": max(len(x) for _, x in tracks) * 1000 // SR}
+              "duration_ms": max(len(x) for _, x in tracks) * 1000 // SR,
+              "cluster_centroids": cluster_centroids,
+              "cluster_info": cluster_info}
     tmp = Path(out_path).with_suffix(".tmp")
     tmp.write_text(json.dumps(result, indent=1), encoding="utf-8")
     tmp.replace(out_path)

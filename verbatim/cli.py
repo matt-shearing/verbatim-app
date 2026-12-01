@@ -382,6 +382,59 @@ def cmd_tray(a) -> int:
     return 0
 
 
+def cmd_voice_enroll(a) -> int:
+    entry = core.voice_enroll(a.id, a.speaker, a.name, role=getattr(a, "role", "") or "")
+    n = len(entry.get("prototypes") or [])
+    chs = ", ".join(sorted((entry.get("centroids") or {}).keys()))
+    print(f"✓ Enrolled {entry['name']} ({n} prototype{'s' if n != 1 else ''}; channels: {chs})")
+    return 0
+
+
+def cmd_voice_list(a) -> int:
+    from . import voiceprints
+    rows = voiceprints.list_speakers()
+    if not rows:
+        print("No enrolled speakers.")
+        return 0
+    for r in rows:
+        chs = ",".join(r["channels"])
+        role = f"  [{r['role']}]" if r["role"] else ""
+        print(f"{r['name']:<24} {r['prototype_count']:>2} proto(s)  "
+              f"{r['total_duration_s']:>6.1f}s  ({chs}){role}")
+    return 0
+
+
+def cmd_voice_forget(a) -> int:
+    from . import voiceprints
+    if voiceprints.forget_speaker(a.name):
+        print(f"✓ Forgot voice print for {a.name}")
+        return 0
+    return _err(f"no enrolled speaker named '{a.name}'")
+
+
+def cmd_voice_test(a) -> int:
+    res = core.voice_test(a.id)
+    auto = res.get("auto_labels") or {}
+    sugg = res.get("suggested_speakers") or {}
+    scores = res.get("scores") or {}
+    if not scores:
+        print("No gallery speakers or centroids to compare.")
+        return 0
+    for cid in sorted(scores.keys()):
+        if cid in auto:
+            name = auto[cid]
+            sc = scores[cid].get(name, 0.0)
+            print(f"{cid:<12} -> AUTO    {name:<22} (sim={sc:.3f})")
+        elif cid in sugg:
+            info = sugg[cid]
+            print(f"{cid:<12} -> SUGGEST {info['name']:<22} "
+                  f"(sim={info['score']:.3f}, margin={info['margin']:.3f})")
+        else:
+            best = max(scores[cid].items(), key=lambda kv: kv[1]) if scores[cid] else ("-", 0.0)
+            print(f"{cid:<12} -> UNKNOWN {'':<22} (best: {best[0]} {best[1]:.3f})")
+    return 0
+
+
 # ── parser ──────────────────────────────────────────────────────────────────
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
@@ -520,6 +573,27 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("tray", help="system tray icon (needs PySide6)")
     s.set_defaults(func=cmd_tray)
+
+    s = sub.add_parser("voice", help="manage persistent local speaker voice prints")
+    vsub = s.add_subparsers(dest="voice_cmd", required=True)
+
+    ve = vsub.add_parser("enroll", help="enroll a speaker cluster from a meeting")
+    ve.add_argument("id", help="meeting id, short id, or 'latest'")
+    ve.add_argument("speaker", help="speaker label or index (e.g. SPEAKER_01, 1, You)")
+    ve.add_argument("name", help='person name (e.g. "Alice Smith")')
+    ve.add_argument("--role", default="", help="optional role/description")
+    ve.set_defaults(func=cmd_voice_enroll)
+
+    vl = vsub.add_parser("list", help="list enrolled speakers")
+    vl.set_defaults(func=cmd_voice_list)
+
+    vf = vsub.add_parser("forget", help="remove an enrolled speaker")
+    vf.add_argument("name", help="speaker name to remove")
+    vf.set_defaults(func=cmd_voice_forget)
+
+    vt = vsub.add_parser("test", help="dry-run voice matching on a meeting")
+    vt.add_argument("id", help="meeting id, short id, or 'latest'")
+    vt.set_defaults(func=cmd_voice_test)
     return p
 
 

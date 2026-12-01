@@ -455,13 +455,25 @@ def _extract_error_detail(raw: str) -> str:
     return ""
 
 
+def _local_api_key() -> str | None:
+    """Optional Bearer token for authenticated local/tailnet OpenAI endpoints."""
+    key = (os.environ.get("VERBATIM_LOCAL_API_KEY")
+           or read_config().get("local_api_key") or "").strip()
+    return key or None
+
+
 def _llm_post(url: str, payload: dict, timeout: int, *,
-              reraise_404: bool = False, model: str | None = None) -> dict:
+              reraise_404: bool = False, model: str | None = None,
+              api_key: str | None = None) -> dict:
     import urllib.request
     import urllib.error
+    headers = {"Content-Type": "application/json"}
+    token = api_key if api_key is not None else _local_api_key()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(
         url, data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"}, method="POST")
+        headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
@@ -613,34 +625,45 @@ def _llm_local(prompt: str, timeout: int = 600, model: str | None = None,
         msgs.append({"role": "system", "content": system})
     msgs.append({"role": "user", "content": prompt})
     truncated = False
-    try:
-        data = _llm_post(f"{base_url}/api/chat", {
-            "model": use_model, "messages": msgs, "think": False, "stream": False,
-            "options": {"temperature": 0.2, "num_ctx": ctx},
-        }, timeout, reraise_404=True, model=use_model)
-        out = (data.get("message") or {}).get("content", "")
-        truncated = data.get("done_reason") == "length"
-        eval_in = data.get("prompt_eval_count")
-        if isinstance(eval_in, int) and eval_in >= ctx - 256:
-            print(
-                f"verbatim: warning: Ollama evaluated {eval_in} prompt tokens "
-                f"against num_ctx={ctx}; input may have been truncated",
-                file=sys.stderr,
-            )
-    except urllib.error.HTTPError as e:
-        e.close()
-        data = _llm_post(f"{base_url}/v1/chat/completions", {
+    direct_openai = base_url.endswith("/v1")
+    openai_url = (f"{base_url}/chat/completions" if direct_openai
+                  else f"{base_url}/v1/chat/completions")
+
+    def _call_openai() -> tuple[str, bool]:
+        data = _llm_post(openai_url, {
             "model": use_model, "messages": msgs,
             "temperature": 0.2, "stream": False,
             "chat_template_kwargs": {"enable_thinking": False},
         }, timeout, reraise_404=False, model=use_model)
         try:
             choice = data["choices"][0]
-            out = (choice.get("message") or {}).get("content")
-            truncated = choice.get("finish_reason") == "length"
+            content = (choice.get("message") or {}).get("content")
+            is_trunc = choice.get("finish_reason") == "length"
         except (KeyError, IndexError, TypeError, AttributeError):
             raise VerbatimError(
                 f"unexpected response from local AI server: {str(data)[:200]}")
+        return content or "", is_trunc
+
+    if direct_openai:
+        out, truncated = _call_openai()
+    else:
+        try:
+            data = _llm_post(f"{base_url}/api/chat", {
+                "model": use_model, "messages": msgs, "think": False, "stream": False,
+                "options": {"temperature": 0.2, "num_ctx": ctx},
+            }, timeout, reraise_404=True, model=use_model)
+            out = (data.get("message") or {}).get("content", "")
+            truncated = data.get("done_reason") == "length"
+            eval_in = data.get("prompt_eval_count")
+            if isinstance(eval_in, int) and eval_in >= ctx - 256:
+                print(
+                    f"verbatim: warning: Ollama evaluated {eval_in} prompt tokens "
+                    f"against num_ctx={ctx}; input may have been truncated",
+                    file=sys.stderr,
+                )
+        except urllib.error.HTTPError as e:
+            e.close()
+            out, truncated = _call_openai()
     if truncated:
         print(
             f"verbatim: warning: local AI output was truncated (hit token/context "
@@ -736,7 +759,7 @@ def list_meetings(limit: int = 200, query: str | None = None) -> list[Meeting]:
         params.append(f"%{query}%")
     sql += " order by started_at desc limit ?"
     params.append(limit)
-    with _db() as con:
+    with closing(_db()) as con:
         rows = con.execute(sql, params).fetchall()
     return [Meeting(**{k: r[k] for k in r.keys()}) for r in rows]
 
@@ -745,7 +768,7 @@ def get_meeting(meeting_id: str) -> Meeting | None:
     if meeting_id == "latest":
         ms = list_meetings(limit=1)
         return ms[0] if ms else None
-    with _db() as con:
+    with closing(_db()) as con:
         r = con.execute(
             "select id,title,started_at,ended_at,duration_secs,status,"
             "chunk_count,model from meetings where id=? or id like ?",
@@ -755,7 +778,7 @@ def get_meeting(meeting_id: str) -> Meeting | None:
 
 
 def speaker_labels(meeting_id: str) -> dict[int, str]:
-    with _db() as con:
+    with closing(_db()) as con:
         rows = con.execute(
             "select speaker_num,label from speaker_labels where meeting_id=?",
             (meeting_id,),
@@ -802,7 +825,7 @@ def _apply_labels(md: str, labels: dict[int, str]) -> str:
 
 
 def _storage_path(full_id: str) -> Path:
-    with _db() as con:
+    with closing(_db()) as con:
         r = con.execute("select storage_path from meetings where id=?",
                         (full_id,)).fetchone()
     if not r or not r["storage_path"]:
@@ -998,6 +1021,18 @@ def identify_speakers(meeting_id: str, refresh: bool = False,
     notes = meeting_context_notes()
     if notes:
         sys_parts.append(notes)
+    suggested = _read_metadata_json(m.id).get("suggested_speakers") or {}
+    if isinstance(suggested, dict) and suggested:
+        hints = [
+            f"- {cid} may be {info.get('name')} (voice similarity {info.get('score')})"
+            for cid, info in sorted(suggested.items())
+            if isinstance(info, dict) and info.get("name")
+        ]
+        if hints:
+            sys_parts.append(
+                "SOFT VOICE-PRINT SUGGESTIONS (verify from context, do not force if wrong):\n"
+                + "\n".join(hints)
+            )
     system = "\n\n".join(sys_parts) or None
 
     out = run_llm(prompt, timeout=900, system=system)
@@ -1182,6 +1217,143 @@ def label_speaker(meeting_id: str, speaker: str, label: str) -> str:
                     "speaker_num,label) values(?,?,?)", (m.id, num, label))
         con.commit()
     return f"Speaker {num} is now {label}"
+
+
+def _read_transcript_json(full_id: str) -> dict:
+    store = _storage_path(full_id)
+    try:
+        return json.loads((store / "transcript.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        raise VerbatimError(f"cannot read transcript for {full_id[:8]}: {e}")
+
+
+def _read_metadata_json(full_id: str) -> dict:
+    store = _storage_path(full_id)
+    p = store / "metadata.json"
+    if not p.exists():
+        return {}
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _write_metadata_json(full_id: str, meta: dict) -> None:
+    store = _storage_path(full_id)
+    (store / "metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+
+def _resolve_centroid_key(centroids: dict, speaker: str) -> str:
+    """Resolve user speaker specifier ('1', 'SPEAKER_01', 'You', '0') to a key in cluster_centroids."""
+    if speaker in centroids:
+        return speaker
+    target_num = int(speaker) if str(speaker).isdigit() else _speaker_num(str(speaker))
+    if target_num is not None:
+        for k in centroids:
+            if _speaker_num(k) == target_num:
+                return k
+    for k in centroids:
+        if k.lower() == str(speaker).strip().lower():
+            return k
+    avail = ", ".join(sorted(centroids.keys())) or "(none)"
+    raise VerbatimError(
+        f"no voice centroid for speaker '{speaker}' in transcript (available: {avail})")
+
+
+def _cluster_inputs_from_transcript(data: dict) -> dict:
+    """Build match_clusters() input carrying channel metadata when available."""
+    raw = data.get("cluster_centroids") or {}
+    info = data.get("cluster_info") or {}
+    out: dict = {}
+    for cid, vec in raw.items():
+        if not vec:
+            continue
+        meta = info.get(cid) if isinstance(info, dict) else None
+        if isinstance(meta, dict) and meta.get("channel"):
+            out[cid] = {"vec": vec, "channel": meta["channel"]}
+        else:
+            ch = "mic" if str(cid).strip().lower() == "you" else "loopback"
+            out[cid] = {"vec": vec, "channel": ch}
+    return out
+
+
+def apply_voiceprints(meeting_id: str, *, transcript_data: dict | None = None,
+                      gallery_path: Path | str | None = None) -> dict:
+    """Match a meeting's cluster centroids against the local voice-print gallery.
+
+    Auto-matched speakers populate `speaker_labels` in index.db (leaving
+    SPEAKER_0N intact in transcript.json so undo/override stays clean).
+    Medium-confidence matches are saved in metadata.json (`suggested_speakers`).
+    """
+    from . import voiceprints
+
+    m = get_meeting(meeting_id)
+    if not m:
+        raise VerbatimError(f"no meeting matching '{meeting_id}'")
+    data = transcript_data if transcript_data is not None else _read_transcript_json(m.id)
+    inputs = _cluster_inputs_from_transcript(data)
+    gallery = voiceprints.load_gallery(gallery_path)
+    res = voiceprints.match_clusters(inputs, gallery)
+
+    for cid, name in res["auto_labels"].items():
+        num = _speaker_num(cid)
+        if num is not None:
+            label_speaker(m.id, str(num), name)
+
+    if res["suggested_speakers"]:
+        meta = _read_metadata_json(m.id)
+        meta["suggested_speakers"] = res["suggested_speakers"]
+        _write_metadata_json(m.id, meta)
+    return res
+
+
+def voice_enroll(meeting_id: str, speaker: str, name: str, *,
+                 role: str = "", gallery_path: Path | str | None = None) -> dict:
+    """Enroll a speaker cluster from a transcribed meeting into voiceprints.json."""
+    from . import voiceprints
+
+    m = get_meeting(meeting_id)
+    if not m:
+        raise VerbatimError(f"no meeting matching '{meeting_id}'")
+    data = _read_transcript_json(m.id)
+    centroids = data.get("cluster_centroids") or {}
+    if not centroids:
+        raise VerbatimError(
+            f"meeting {m.short_id} has no stored cluster_centroids — re-transcribe audio first")
+    key = _resolve_centroid_key(centroids, speaker)
+    vec = centroids[key]
+    info = (data.get("cluster_info") or {}).get(key) or {}
+    channel = info.get("channel") or ("mic" if key.lower() == "you" else "loopback")
+    duration_s = float(info.get("duration_s") or 0.0)
+    if duration_s <= 0.0:
+        duration_s = sum(
+            max(0, int(s.get("end_ms", 0)) - int(s.get("start_ms", 0))) / 1000.0
+            for s in data.get("segments", [])
+            if s.get("speaker_id") == key
+        )
+    try:
+        return voiceprints.enroll_speaker(
+            name, vec, channel=channel, duration_s=duration_s,
+            meeting_id=m.id, role=role, path=gallery_path,
+        )
+    except ValueError as e:
+        raise VerbatimError(str(e))
+
+
+def voice_test(meeting_id: str, *, gallery_path: Path | str | None = None) -> dict:
+    """Dry-run voice-print matching for a meeting without modifying DB or metadata."""
+    from . import voiceprints
+
+    m = get_meeting(meeting_id)
+    if not m:
+        raise VerbatimError(f"no meeting matching '{meeting_id}'")
+    data = _read_transcript_json(m.id)
+    inputs = _cluster_inputs_from_transcript(data)
+    if not inputs:
+        raise VerbatimError(
+            f"meeting {m.short_id} has no stored cluster_centroids — re-transcribe audio first")
+    gallery = voiceprints.load_gallery(gallery_path)
+    return voiceprints.match_clusters(inputs, gallery)
 
 
 def delete_meeting(meeting_id: str) -> str:
@@ -1439,6 +1611,11 @@ def process_recording(audio: Path, title: str | None = None,
              1, str(store), 1, data.get("engine")))
         con.commit()
     _remember_audio(mid, audio)
+    if data.get("cluster_centroids"):
+        try:
+            apply_voiceprints(mid, transcript_data=data)
+        except Exception as e:  # noqa: BLE001 — voice matching never blocks saving a meeting
+            print(f"verbatim: warning: voiceprint match failed: {e}", file=sys.stderr)
 
     write_state("processing", message="Writing the summary", meeting_id=mid, **common)
     path, _ = build_note(mid, engine=engine)

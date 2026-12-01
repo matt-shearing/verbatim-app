@@ -325,15 +325,19 @@ async function openMeeting(id){
     if(box.style.display!=='none'){box.style.display='none';return}
     const slots=(m.speaker_slots||[]).filter(s=>s.num!==null);
     if(!slots.length){box.innerHTML='<div class="hint">No speakers detected yet.</div>';box.style.display='';return}
+    const sugg=m.suggested_speakers||{};
     box.innerHTML='<div class="hint">Name each speaker, then Save — updates the transcript and chips.</div>'+
-      slots.map(s=>`<div class="lblrow"><span class="tagpill">${esc(s.raw)}</span>→
-        <input class="lblinput" data-num="${s.num}" value="${esc(s.label)}" placeholder="Full name…"></div>`).join('')+
+      slots.map(s=>{const sg=sugg[s.raw]; const ph=sg?`Suggested: ${sg.name} (${Math.round((sg.score||0)*100)}%)`:'Full name…';
+        return `<div class="lblrow"><span class="tagpill">${esc(s.raw)}</span>→
+        <input class="lblinput" data-num="${s.num}" value="${esc(s.label)}" placeholder="${esc(ph)}">
+        <label style="font-size:12px;color:var(--dim);white-space:nowrap"><input type="checkbox" class="lblrem" data-num="${s.num}"> Remember voice</label></div>`}).join('')+
       '<button id="lblsave" class="primary" style="margin-top:8px">Save names</button>';
     box.style.display='';
     box.querySelector('#lblsave').onclick=async e=>{e.target.innerHTML='<span class="spin"></span> Saving…';
       const ins=[...box.querySelectorAll('.lblinput')].filter(i=>i.value.trim());
-      for(const i of ins){await fetch('/api/meeting/'+id+'/label',{method:'POST',
-        body:JSON.stringify({speaker:i.dataset.num,name:i.value.trim()})})}
+      for(const i of ins){const rem=box.querySelector(`.lblrem[data-num="${i.dataset.num}"]`)?.checked||false;
+        await fetch('/api/meeting/'+id+'/label',{method:'POST',
+        body:JSON.stringify({speaker:i.dataset.num,name:i.value.trim(),remember:rem})})}
       openMeeting(id)};
     box.querySelector('.lblinput')?.focus()};
   $('#del').onclick=async()=>{if(!confirm('Delete this meeting permanently?'))return;
@@ -521,6 +525,9 @@ class Handler(BaseHTTPRequestHandler):
                     d["note_path"] = str(note)
                     d["note_exists"] = note.exists()
                     d["audio_path"] = str(audio) if audio else None
+                    d["suggested_speakers"] = (
+                        core._read_metadata_json(m.id).get("suggested_speakers") or {}
+                    )
                     return self._json(d)
                 if parts[4] == "transcript":
                     return self._text(core.export_transcript(mid))
@@ -603,6 +610,11 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"ok": True})
                 if action == "label":
                     core.label_speaker(mid, str(b.get("speaker")), b.get("name", ""))
+                    if b.get("remember"):
+                        try:
+                            core.voice_enroll(mid, str(b.get("speaker")), b.get("name", ""))
+                        except VerbatimError:
+                            pass
                     return self._json({"ok": True})
                 if action == "delete":
                     m = core.get_meeting(mid)
