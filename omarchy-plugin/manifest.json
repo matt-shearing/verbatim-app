@@ -7,9 +7,11 @@
   "license": "MIT",
   "description": "Verbatim meeting recorder on the bar: a mic that shows idle, recording time, transcribing progress or an error. Left click starts or stops a recording, middle click opens the app, right click opens a small panel.",
   "kinds": [
+    "service",
     "bar-widget"
   ],
   "entryPoints": {
+    "service": "Service.qml",
     "barWidget": "Panel.qml"
   },
   "barWidget": {

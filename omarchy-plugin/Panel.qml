@@ -1,126 +1,55 @@
 import QtQuick
 import Quickshell
-import Quickshell.Io
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
 // Bar widget for Verbatim, the local meeting recorder.
-//
-// Reads ~/.local/share/verbatim/state.json (written atomically by the
-// Python side on every transition) and runs `verbatim` detached for
-// actions. Left click starts or stops, middle click opens the app, right
-// click opens this panel. The bar holds one copy per monitor; each copy
-// only reads the file and launches commands, so they cannot desync.
+// State and CLI actions live in singleton Service.qml; this file only draws.
 Panel {
   id: root
 
   moduleName: "contra.verbatim"
   ipcTarget: "contra.verbatim"
-  manageIpc: true
+  manageIpc: false
 
-  readonly property string statePath: Quickshell.env("HOME") + "/.local/share/verbatim/state.json"
-  property var st: Model.idle()
-  property real nowMs: Date.now()
-  // Set after a start/stop request so a double click does not undo it.
-  property bool pending: false
+  readonly property var service: bar?.shell?.serviceFor("contra.verbatim")
+  readonly property var st: service && service.st ? service.st : Model.idle()
+  readonly property real nowMs: service ? service.nowMs : Date.now()
 
   readonly property bool recording: st.state === "recording"
   readonly property bool processing: st.state === "processing"
   readonly property bool failed: st.state === "error"
 
-  readonly property color fg: bar ? bar.barForeground : Color.bar.text
+  readonly property color popupFg: Commons.Color.popups.text
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property color redColor: bar ? bar.urgent : Color.urgent
   readonly property color stateColor: recording ? redColor
                                     : processing ? Commons.Color.accent
                                     : failed ? Model.AMBER
-                                    : fg
+                                    : popupFg
 
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
-  function run(args) {
-    Quickshell.execDetached(Model.verbatimCommand(args))
-  }
-
-  function markPending() {
-    root.pending = true
-    pendingTimer.restart()
-  }
-
-  function toggleRecording() {
-    if (root.pending) return
-    if (root.processing) {
-      openApp()
-      return
-    }
-    markPending()
-    run(["toggle", "--no-open"])
-  }
-
+  function toggleRecording() { if (root.service) root.service.toggleRecording() }
   function startRecording(title) {
-    if (root.pending || root.recording || root.processing) return
-    var t = String(title || "").trim()
-    markPending()
-    run(t !== "" ? ["start", t] : ["start"])
-    titleField.text = ""
+    if (!root.service) return
+    root.service.startRecording(title)
   }
-
-  function stopRecording() {
-    if (root.pending || !root.recording) return
-    markPending()
-    run(["stop", "--no-open"])
-  }
-
+  function stopRecording() { if (root.service) root.service.stopRecording() }
   function openApp() {
-    run(["app"])
+    if (root.service) root.service.openApp()
     root.close()
   }
 
-  onStChanged: {
-    root.pending = false
-    root.nowMs = Date.now()
-  }
+  onRecordingChanged: if (recording) titleField.text = ""
 
   onOpenedChanged: if (opened) {
-    stateFile.reload()
+    if (root.service) root.service.reload()
     if (!root.recording && !root.processing)
       Qt.callLater(function() { titleField.forceActiveFocus() })
-  }
-
-  FileView {
-    id: stateFile
-    path: root.statePath
-    watchChanges: true
-    printErrors: false
-    onLoaded: root.st = Model.parse(text())
-    onLoadFailed: root.st = Model.idle()
-    onFileChanged: reload()
-  }
-
-  // Safety net: inotify loses a watch that starts on a missing file, so
-  // re-read the small file every few seconds as well.
-  Timer {
-    interval: 3000
-    running: true
-    repeat: true
-    onTriggered: stateFile.reload()
-  }
-
-  Timer {
-    interval: 1000
-    running: root.recording
-    repeat: true
-    triggeredOnStart: true
-    onTriggered: root.nowMs = Date.now()
-  }
-
-  Timer {
-    id: pendingTimer
-    interval: 4000
-    onTriggered: root.pending = false
   }
 
   BarIconButton {
@@ -132,7 +61,7 @@ Panel {
     activeColor: root.stateColor
     useActiveColor: true
     dimmed: root.st.state === "idle"
-    labelText: Model.barLabel(root.st, root.nowMs)
+    labelText: !(root.bar && root.bar.vertical) ? Model.barLabel(root.st, root.nowMs) : ""
     slotSize: Style.bar.iconSlot
     fixedWidth: labelText !== "" ? Math.ceil(labelMetrics.advanceWidth) + Style.space(4) + slotSize : slotSize
     tooltipText: Model.tooltip(root.st, root.nowMs)
@@ -149,6 +78,10 @@ Panel {
     font.pixelSize: Style.bar.iconFont
     // Measure the widest form of the time so the bar does not jiggle.
     text: button.labelText.replace(/[0-9]/g, "0")
+  }
+
+  component PlainText: Text {
+    textFormat: Text.PlainText
   }
 
   KeyboardPanel {
@@ -177,44 +110,44 @@ Panel {
 
         Row {
           spacing: Style.space(8)
-          Text {
+          PlainText {
             anchors.verticalCenter: parent.verticalCenter
             text: Model.glyph(root.st)
             color: root.stateColor
             font.family: root.fontFamily
             font.pixelSize: Style.font.title
           }
-          Text {
+          PlainText {
             anchors.verticalCenter: parent.verticalCenter
             text: "Verbatim"
-            color: root.fg
+            color: root.popupFg
             font.family: root.fontFamily
             font.pixelSize: Style.font.title
             font.bold: true
           }
         }
 
-        Text {
+        PlainText {
           width: parent.width
           text: Model.statusLine(root.st, root.nowMs)
-          color: root.st.state === "idle" ? root.fg : root.stateColor
+          color: root.st.state === "idle" ? root.popupFg : root.stateColor
           wrapMode: Text.WordWrap
           font.family: root.fontFamily
           font.pixelSize: Style.font.body
         }
 
-        Text {
+        PlainText {
           width: parent.width
           visible: root.st.state !== "idle" && root.st.title !== ""
           text: root.st.title
-          color: root.fg
+          color: root.popupFg
           opacity: 0.7
           wrapMode: Text.WordWrap
           font.family: root.fontFamily
           font.pixelSize: Style.font.bodySmall
         }
 
-        Text {
+        PlainText {
           width: parent.width
           visible: root.failed && root.st.message !== ""
           text: root.st.message
@@ -224,24 +157,24 @@ Panel {
           font.pixelSize: Style.font.bodySmall
         }
 
-        Text {
+        PlainText {
           width: parent.width
           visible: root.processing
           text: "You can start a new recording once this finishes."
-          color: root.fg
+          color: root.popupFg
           opacity: 0.6
           wrapMode: Text.WordWrap
           font.family: root.fontFamily
           font.pixelSize: Style.font.bodySmall
         }
 
-        PanelSeparator { foreground: root.fg }
+        PanelSeparator { foreground: root.popupFg }
 
         TextField {
           id: titleField
           width: parent.width
           visible: !root.recording && !root.processing
-          foreground: root.fg
+          foreground: root.popupFg
           placeholderText: "Meeting title (optional)"
           onAccepted: root.startRecording(text)
           Keys.onEscapePressed: root.close()
@@ -253,7 +186,7 @@ Panel {
           text: root.recording ? "Stop recording" : "Start recording"
           iconText: root.recording ? Model.GLYPH_REC : Model.GLYPH_MIC
           bordered: true
-          foreground: root.recording ? root.redColor : root.fg
+          foreground: root.recording ? root.redColor : root.popupFg
           fontFamily: root.fontFamily
           fontSize: Style.font.title
           verticalPadding: Style.space(10)
@@ -266,7 +199,7 @@ Panel {
           iconText: String.fromCodePoint(0xF03CC)
           bordered: true
           leftAlign: true
-          foreground: root.fg
+          foreground: root.popupFg
           fontFamily: root.fontFamily
           onClicked: root.openApp()
         }
